@@ -1,0 +1,90 @@
+# Manual probe: build libmozc.so (4 ABIs) and the OSS dictionary data for Android.
+# Based on upstream .github/workflows/android.yaml (build_on_linux).
+name: Android probe (manual)
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # Standard GitHub-hosted runner (free for public repositories). Do not use larger runners.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 150
+
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          submodules: false
+          persist-credentials: false
+
+      - name: setup
+        run: |
+          sudo apt-get update
+          nproc && free -h && df -h .
+
+      - name: Try to restore update_deps cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: src/third_party_cache
+          key: update_deps-${{ runner.os }}-${{ hashFiles('src/build_tools/update_deps.py') }}
+
+      - name: Install dependencies
+        working-directory: ./src
+        run: |
+          python3 build_tools/update_deps.py
+
+      - name: build
+        working-directory: ./src
+        run: |
+          bazelisk build --config oss_android --config release_build \
+            package //data_manager/oss:mozc_dataset_for_oss
+
+      - name: collect and inspect outputs
+        working-directory: ./src
+        run: |
+          mkdir -p /tmp/out /tmp/libs
+          cp bazel-bin/android/jni/native_libs.zip /tmp/out/
+          cp bazel-bin/data_manager/oss/mozc.data /tmp/out/
+          chmod u+w /tmp/out/*
+          echo "=== files (bytes)"; ls -l /tmp/out
+          echo "=== sha256"; sha256sum /tmp/out/*
+          echo "=== zip contents"; unzip -l /tmp/out/native_libs.zip
+          unzip -q /tmp/out/native_libs.zip -d /tmp/libs
+          for so in $(find /tmp/libs -name '*.so' | sort); do
+            echo "=== $so"
+            file "$so"
+            echo "-- LOAD segments (last column = alignment)"; readelf -lW "$so" | grep -E '^ +LOAD'
+            echo "-- NEEDED"; readelf -dW "$so" | grep NEEDED
+            echo "-- exported JNI symbols"; readelf --dyn-syms -W "$so" | grep -E ' (JNI_|Java_)' || true
+          done
+          echo "=== gzip size of mozc.data"; gzip -9 -c /tmp/out/mozc.data | wc -c
+          df -h .
+
+      - name: list external dependencies (license cross-check)
+        working-directory: ./src
+        continue-on-error: true
+        run: |
+          for t in //android/jni:mozc //data_manager/oss:mozc_dataset_for_oss; do
+            echo "=== $t"
+            bazelisk cquery --config oss_android --config release_build "deps($t)" \
+              | grep -oE '^@@?[^/]+' | sort | uniq -c
+          done
+
+      - name: upload native libs
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: native_libs
+          path: /tmp/out/native_libs.zip
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: upload dictionary data
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: mozc_data_oss
+          path: /tmp/out/mozc.data
+          retention-days: 1
+          if-no-files-found: error
