@@ -2,7 +2,13 @@
 # Based on upstream .github/workflows/android.yaml (build_on_linux).
 name: Android probe (manual)
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      api_level:
+        description: Minimum Android API level of libmozc.so
+        required: true
+        default: "24"
 
 permissions:
   contents: read
@@ -36,6 +42,15 @@ jobs:
         run: |
           python3 build_tools/update_deps.py
 
+      - name: set Android API level
+        working-directory: ./src
+        env:
+          API_LEVEL: ${{ inputs.api_level }}
+        run: |
+          [[ "$API_LEVEL" =~ ^[0-9]{2}$ ]]
+          sed -i "/android_ndk_repository_extension.configure(/a\    api_level = ${API_LEVEL}," MODULE.bazel
+          grep -A3 'android_ndk_repository_extension.configure(' MODULE.bazel
+
       - name: build
         working-directory: ./src
         run: |
@@ -60,6 +75,12 @@ jobs:
             echo "-- NEEDED"; readelf -dW "$so" | grep NEEDED
             echo "-- exported JNI symbols"; readelf --dyn-syms -W "$so" | grep -E ' (JNI_|Java_)' || true
           done
+          echo "=== stripped sizes (bytes, raw / gzip -9)"
+          STRIP=third_party/ndk/android-ndk-r30/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip
+          for so in $(find /tmp/libs -name '*.so' | sort); do
+            $STRIP --strip-unneeded -o /tmp/stripped.so "$so"
+            echo "$so $(stat -c %s /tmp/stripped.so) $(gzip -9 -c /tmp/stripped.so | wc -c)"
+          done
           echo "=== gzip size of mozc.data"; gzip -9 -c /tmp/out/mozc.data | wc -c
           df -h .
 
@@ -67,7 +88,8 @@ jobs:
         working-directory: ./src
         continue-on-error: true
         run: |
-          for t in //android/jni:mozc //data_manager/oss:mozc_dataset_for_oss; do
+          # native_libs applies the Android platform transition; querying :mozc directly does not.
+          for t in //android/jni:native_libs; do
             echo "=== $t"
             bazelisk cquery --config oss_android --config release_build "deps($t)" \
               | grep -oE '^@@?[^/]+' | sort | uniq -c
